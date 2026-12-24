@@ -16,7 +16,7 @@ from . import findings
 from .github import Conflict
 from .validation import canonical, check
 
-FINAL = {"closed", "merged", "expired", "conflict", "previewed", "resolved"}
+FINAL = {"closed", "merged", "expired", "conflict", "previewed", "resolved", "approved"}
 WORK = {"reserving", "queued", "publishing"}
 REVIEW = {"in_review", "changes_requested"}
 MAX_DRAFT = 32768
@@ -71,6 +71,8 @@ class Preview:
 
 
 class Service:
+    standalone = False
+
     def __init__(self, path, backend, *, queue=None, validator=check, now=time.time):
         self.path = path
         self.backend = backend
@@ -156,10 +158,14 @@ class Service:
         db.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,?)",
                    (job["id"], job["owner"], job["state"], due, json.dumps(job)))
 
+    @staticmethod
+    def _submitted(job):
+        return job["pr"] is not None
+
     def _expire(self, db):
         for data, in db.execute("SELECT data FROM jobs WHERE state IN ('claimed','needs_changes')").fetchall():
             job = json.loads(data)
-            if not job["pr"] and job["expires"] <= self.now():
+            if not self._submitted(job) and job["expires"] <= self.now():
                 job["state"] = "expired"
                 self._save(db, job)
 
@@ -291,7 +297,7 @@ class Service:
             for job in active:
                 if keys == job["keys"]:
                     return self._public(job)
-            require(len(active) < 5 and all(j["pr"] for j in active),
+            require(len(active) < 5 and all(self._submitted(j) for j in active),
                     "Finish the current assignment before reserving another.", 409)
             require(not self._held(db).intersection(keys), "Already reserved. Pick another assignment.", 409)
             recent = db.execute("SELECT count(*) FROM jobs WHERE owner=? AND json_extract(data,'$.finding') IS NULL "
@@ -393,7 +399,7 @@ class Service:
             require(job["state"] in {"claimed", "needs_changes"} | REVIEW,
                     "This submission cannot be edited in its current state.", 409)
             require(job["version"] < 50, "Revision limit reached. Contact a maintainer.", 429)
-            if not job["pr"]:
+            if not self._submitted(job):
                 job["credit"] = account[1] if data.get("credit") else ""
             job.update(drafts=combined, version=version+1, state="queued",
                        problems={}, notice="", attempts=0)
