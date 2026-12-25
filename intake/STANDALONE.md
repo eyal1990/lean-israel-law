@@ -129,6 +129,9 @@ versions and reviewer comments stay restricted. Apply the project's
 * Use one process and a persistent local volume. Back up SQLite consistently
   along with the release and its pinned sources. Protect backups as private
   data. Restore them together. Never share this file across replicas.
+* On startup, the service restores the recorded decision and timestamp if an
+  older worker left a decided revision in `in_review`. A later revision stays
+  open for its own review.
 * Start with a dedicated database. A repository-bound database is refused.
   Before a production switch, stop new reservations on the previous system,
   reconcile pending work and capture a complete updated baseline. Two independent

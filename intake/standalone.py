@@ -41,6 +41,24 @@ class Standalone(Service):
                     key TEXT PRIMARY KEY, id TEXT NOT NULL, version INTEGER NOT NULL);
                 CREATE INDEX IF NOT EXISTS review_queue ON jobs(state, id);
             """)
+        # Older workers could reopen a decided revision. Never carry a decision
+        # forward to a contributor's subsequent edit.
+        with self.transaction() as db:
+            reopened = db.execute("""
+                SELECT data, action, decided FROM jobs JOIN decisions USING(id)
+                WHERE state='in_review' AND version=json_extract(data, '$.version')
+            """).fetchall()
+            for data, action, decided in reopened:
+                job = json.loads(data)
+                job.update(state=self._decision_state(job, action), updated=decided)
+                db.execute("UPDATE jobs SET state=?, due=NULL, data=? WHERE id=?",
+                           (job["state"], json.dumps(job), job["id"]))
+
+    @staticmethod
+    def _decision_state(job, action):
+        finding = "finding" in job
+        return {"approve": "resolved" if finding else "approved", "reject": "closed",
+                "request_changes": "feedback" if finding else "changes_requested"}[action]
 
     def invite_reviewer(self, credit):
         owner, token = self.invite(credit)
@@ -51,10 +69,6 @@ class Standalone(Service):
     @staticmethod
     def _submitted(job):
         return job["expires"] is None
-
-    @staticmethod
-    def _watching(job):
-        return False
 
     def _held(self, db):
         return (super()._held(db) | self.backend.existing |
@@ -159,9 +173,7 @@ class Standalone(Service):
             if comment:
                 job["feedback"].append(dict(author=account[1] or "Reviewer", text=comment, at=now,
                                             version=version, current=True))
-            finding = "finding" in job
-            job["state"] = {"approve": "resolved" if finding else "approved", "reject": "closed",
-                            "request_changes": "feedback" if finding else "changes_requested"}[action]
+            job["state"] = self._decision_state(job, action)
             self._save(db, job)
             return self._public(job)
 

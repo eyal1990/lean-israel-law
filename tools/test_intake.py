@@ -680,14 +680,73 @@ class TestStandalone(IntakeRequests):
         self.assertEqual(self.request("POST", self.review, dict(action="approve", version=1))[0], 403)
         self.assertEqual(self.request("GET", "/rules")[1]["keys"], [])
 
-    def test_finding_round_trip(self):
-        data = dict(finding=next(iter(findings.catalog())), publish=True,
+    def decide_finding(self, key, action, expected):
+        data = dict(finding=key, publish=True,
                     report=dict(text="Review these words.", source="Example only"))
         status, job = self.request("POST", "/findings", data)
         self.assertEqual(status, 202)
         self.assertTrue(self.service.work())
         review = "/reviews/" + job["id"]
-        decision = dict(action="approve", version=1)
-        self.assertEqual(self.request("POST", review, decision, token=self.reviewer)[1]["state"], "resolved")
+        decision = dict(action=action, version=1, comment="Reviewer note.")
+        status, result = self.request("POST", review, decision, token=self.reviewer)
+        self.assertEqual((status, result["state"]), (200, expected))
+        return "/submissions/" + job["id"], review, decision
+
+    def test_polling_preserves_finding_decisions(self):
+        keys = iter(findings.catalog())
+        for action, state in (("approve", "resolved"), ("reject", "closed")):
+            with self.subTest(action=action):
+                url, review, decision = self.decide_finding(next(keys), action, state)
+                original = dict(action=action, comment=decision["comment"], at=self.now)
+                self.now += 60
+                polled = self.request("GET", url)[1]
+                self.assertEqual(polled["state"], state)
+                self.assertFalse(self.service.work())
+                self.assertEqual(self.request("GET", url)[1]["state"], state)
+                self.assertFalse(polled["refreshing"])
+                self.assertEqual(self.request("GET", url + "/revisions/1")[1]["decision"], original)
+                self.assertEqual(self.request("POST", review, decision, token=self.reviewer)[0], 409)
         self.assertEqual(self.request("GET", "/rules")[1]["keys"], [])
+        self.assertEqual(self.request("GET", "/reviews", token=self.reviewer)[1]["submissions"], [])
+
+    def test_stale_work_cannot_reopen_decided_submissions(self):
+        keys = iter(findings.catalog())
+        urls = [self.decide_finding(next(keys), action, state)[0] for action, state in
+                (("approve", "resolved"), ("reject", "closed"), ("request_changes", "feedback"))]
+        self.reserve()
+        self.assertEqual(self.request("POST", "/submit", self.data)[0], 202)
+        self.assertTrue(self.service.work())
+        decision = dict(action="approve", version=1)
+        self.assertEqual(self.request("POST", self.review, decision, token=self.reviewer)[0], 200)
+        urls.append(self.url)
+        before = [self.request("GET", url) for url in urls]
+        self.now += 60
+        # Simulate old refreshes persisted before the worker restarted.
+        with self.service.transaction() as db:
+            db.execute("UPDATE jobs SET due=?", (self.now,))
+        self.restart()
+        for _ in urls:
+            self.assertTrue(self.service.work())
         self.assertFalse(self.service.work())
+        self.assertEqual([self.request("GET", url) for url in urls], before)
+        self.assertEqual(self.request("GET", "/reviews", token=self.reviewer)[1]["submissions"], [])
+
+    def test_restart_recovers_only_the_decided_revision(self):
+        keys = iter(findings.catalog())
+        url, review, decision = self.decide_finding(next(keys), "reject", "closed")
+        closed = self.request("GET", url)
+        edited, _, _ = self.decide_finding(next(keys), "request_changes", "feedback")
+        update = dict(version=1, publish=True, report=dict(text="Revised report.", source="Example only"))
+        self.assertEqual(self.request("PATCH", edited, update)[0], 202)
+        self.assertTrue(self.service.work())
+        self.now += 60
+        # An earlier worker already reopened the rejected version, leaving its decision intact.
+        with self.service.transaction() as db:
+            job = self.service._find(db, self.number, closed[1]["id"])
+            job["state"] = "in_review"
+            self.service._save(db, job)
+        self.restart()
+        self.assertEqual(self.request("GET", url), closed)
+        self.assertEqual(self.request("POST", review, decision, token=self.reviewer)[0], 409)
+        current = self.request("GET", edited)[1]
+        self.assertEqual((current["version"], current["state"]), (2, "in_review"))
